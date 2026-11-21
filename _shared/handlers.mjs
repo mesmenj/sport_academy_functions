@@ -56,6 +56,31 @@ export function createHandler(name, config, { fetcher = fetch, db = platform(con
         const duration = ttl(config.assetTtl);
         const asset = await db.rpc('authorize_asset_read', { p_academy: uuid(body.academy_id), p_asset: uuid(body.asset_id) }, token);
         result = { url: await db.sign(asset.bucket, asset.path, duration), expires_in: duration };
+      } else if (name === 'create-invitation-link') {
+        const token = request.headers.get('authorization')?.match(/^Bearer (.+)$/i)?.[1];
+        const user = await db.user(token);
+        const body = await jsonBody(request);
+        const id = uuid(body?.invitation_id);
+        const invitation = await db.rpc('svc_claim_invitation_for_request', { p_invitation: id, p_actor: user.id });
+        if (invitation?.outcome === 'SENT' && typeof invitation.invitation_url === 'string') {
+          result = { outcome: 'SENT', invitation_url: invitation.invitation_url };
+        } else {
+          const base = new URL(required(config.invitationUrl));
+          const origins = (config.allowedOrigins ?? '').split(',').map(x => x.trim()).filter(Boolean);
+          if (base.protocol !== 'https:' || base.pathname !== '/auth/invitation' || base.search || base.hash || !origins.includes(base.origin)) {
+            throw new HttpError(503, 'INVALID_CALLBACK');
+          }
+          const secret = required(config.invitationSecret);
+          if (secret.length < 32 || invitation?.id !== id || typeof invitation.lease_token !== 'string') throw new HttpError(503, 'INVITATION_UNAVAILABLE');
+          const hmac = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+          const tokenValue = hex(await crypto.subtle.sign('HMAC', hmac, new TextEncoder().encode(`${invitation.id}/${invitation.lease_token}`)));
+          const auth = await db.generateLink(invitation.email, invitation.existing_user);
+          if (auth.id == null || !auth.hashed_token || !['invite', 'magiclink'].includes(auth.verification_type)) throw new HttpError(502, 'AUTH_PROVISIONING_FAILED');
+          base.hash = new URLSearchParams({ invitation: invitation.id, token: tokenValue, token_hash: auth.hashed_token, type: auth.verification_type }).toString();
+          await db.rpc('svc_finish_invitation', { p_invitation: invitation.id, p_lease: invitation.lease_token,
+            p_user: uuid(auth.id), p_digest: await digest(new TextEncoder().encode(tokenValue)), p_link: base.toString() });
+          result = { outcome: 'SENT', invitation_url: base.toString() };
+        }
       } else if (name === 'provision-invitation') {
         const base = new URL(required(config.invitationUrl));
         if (base.protocol !== 'https:' && !(base.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(base.hostname))) throw new HttpError(503, 'INVALID_CALLBACK');
