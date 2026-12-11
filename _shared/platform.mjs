@@ -8,13 +8,19 @@ export function platform(config, fetcher = fetch) {
     try { result = await fetcher(`${config.supabaseUrl}${url}`, { ...options, signal: AbortSignal.timeout(15000) }); }
     catch { throw new HttpError(502, 'UPSTREAM_UNAVAILABLE'); }
     if (!result.ok) {
-      // Never forward provider messages, email addresses or credentials to clients.
+      // Only stable business codes (LAST_OWNER, ...) from opted-in RPCs reach the client;
+      // never forward provider messages, email addresses or credentials.
+      if (options.businessCodes && [400, 404].includes(result.status)) {
+        const code = (await result.json().catch(() => ({}))).message;
+        if (typeof code === 'string' && /^[A-Z][A-Z_]{2,59}$/.test(code)) throw new HttpError(409, code);
+      }
       throw new HttpError(result.status === 401 || result.status === 403 ? 403 : 502, 'UPSTREAM_REJECTED');
     }
     return result;
   }
-  const rpc = async (name, args, token) => (await call(`/rest/v1/rpc/${name}`, {
+  const rpc = async (name, args, token, businessCodes = false) => (await call(`/rest/v1/rpc/${name}`, {
     method: 'POST', headers: { ...(token ? headers(token) : service), 'Content-Type': 'application/json' }, body: JSON.stringify(args),
+    businessCodes,
   })).json();
   return {
     rpc,
@@ -23,6 +29,16 @@ export function platform(config, fetcher = fetch) {
       const user = await (await call('/auth/v1/user', { headers: headers(token) })).json();
       if (!user.id || !user.email_confirmed_at) throw new HttpError(403, 'VERIFIED_EMAIL_REQUIRED');
       return user;
+    },
+    async signOut(token) {
+      await call('/auth/v1/logout?scope=global', { method: 'POST', headers: headers(token) });
+    },
+    async scrubUser(id, email) {
+      // The Auth row stays (user_profiles FK): replace the address, make the
+      // password unknowable and ban sign-in. The ban outlives any refresh token.
+      const password = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, '0')).join('');
+      await call(`/auth/v1/admin/users/${encodeURIComponent(id)}`, { method: 'PUT', headers: { ...service, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, email_confirm: true, password, ban_duration: '876000h', user_metadata: {} }) });
     },
     async generateLink(email, existing) {
       return (await call('/auth/v1/admin/generate_link', { method: 'POST', headers: { ...service, 'Content-Type': 'application/json' },

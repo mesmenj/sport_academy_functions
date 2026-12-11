@@ -81,6 +81,20 @@ export function createHandler(name, config, { fetcher = fetch, db = platform(con
             p_user: uuid(auth.id), p_digest: await digest(new TextEncoder().encode(tokenValue)), p_link: base.toString() });
           result = { outcome: 'SENT', invitation_url: base.toString() };
         }
+      } else if (name === 'delete-account') {
+        const token = request.headers.get('authorization')?.match(/^Bearer (.+)$/i)?.[1];
+        const user = await db.user(token);
+        const body = await jsonBody(request);
+        if (body?.confirm !== 'DELETE_MY_ACCOUNT') throw new HttpError(400, 'CONFIRMATION_REQUIRED');
+        // Database first (atomic, replayable), then Auth: a failed scrub is retried
+        // by the same user, whose sign-in still works until the scrub succeeds.
+        const deleted = await db.rpc('svc_delete_account', { p_actor: uuid(user.id) }, undefined, true);
+        if (deleted?.outcome !== 'DELETED' || typeof deleted.auth_email !== 'string' || !deleted.auth_email.endsWith('@deleted.invalid')) {
+          throw new HttpError(502, 'DELETION_FAILED');
+        }
+        try { await db.signOut(token); } catch { /* Already revoked or expired; the ban below still applies. */ }
+        await db.scrubUser(user.id, deleted.auth_email);
+        result = { outcome: 'DELETED' };
       } else if (name === 'provision-invitation') {
         const base = new URL(required(config.invitationUrl));
         if (base.protocol !== 'https:' && !(base.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(base.hostname))) throw new HttpError(503, 'INVALID_CALLBACK');
